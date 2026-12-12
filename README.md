@@ -1,4 +1,4 @@
-# Najma: a bilingual banking agent
+# Agentic AI: Najma, a bilingual banking agent
 
 An AI customer service agent for a fictional Kuwaiti bank. It understands English and Arabic (including Gulf dialect),
 and it completes the request instead of only answering: it blocks a stolen card, orders a statement, checks a loan,
