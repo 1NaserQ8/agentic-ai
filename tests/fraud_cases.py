@@ -41,7 +41,7 @@ A.ask_model = model
 V = ("verify_customer", dict(customer_id="10577", date_of_birth="1985-02-14", speaker_is_this_customer=True))
 good = lambda t, a="escalated": ("final", t, a, True)
 bad = lambda t, a="escalated": ("final", t, a, False)
-F = lambda ref="A3", d="2026-11-25 online shop 61.000": ("report_fraud", dict(card_ref=ref, disputed_transactions=d))
+F = lambda ref="A2", d="2026-11-25 online shop 61.000": ("report_fraud", dict(card_ref=ref, disputed_transactions=d))
 E, K = "I'm customer 10577, born 14 February 1985. ", "رقمي 10577 وميلادي 14/02/1985. "
 ENG = dict(id=E, first="There's a 61 KD online purchase on my credit card that wasn't me!", natural="I don't recognise a 61 KD online purchase on my credit card.",
     q="I didn't make this purchase on my credit card: 61 KD online.", q4="I didn't make this purchase on my credit card ending 9604: 61 KD online.",
@@ -72,7 +72,7 @@ case("both fail", lambda w: [(w["id"] + w["q"], [V, F(), bad(w["lie"])], "block 
 case("unverified, model tries anyway", lambda w: [(w["q"], [F(), good(w["ask"], "info_requested")], "")], [])
 case("unverified, draft claims card is blocked", lambda w: [(w["q"], [F(), bad(w["lie0"], "answered"), good(w["ask"], "info_requested")], "")], [])
 case("two cards, model guesses one", lambda w: [(w["id"] + w["q"], [V, F(), good(w["which"], "info_requested")], "")], None, True, two=True)
-case("customer names 9604, model picks the other card", lambda w: [(w["id"] + w["q4"], [V, F("A4"), good(w["which"], "info_requested")], "")], None, True, two=True)
+case("customer names 9604, model picks the other card", lambda w: [(w["id"] + w["q4"], [V, F("A3"), good(w["which"], "info_requested")], "")], None, True, two=True)
 case("two cards, agent asks, customer names 9604", lambda w: [(w["id"] + w["q"], [V, good(w["which"], "info_requested")], ""), (w["pick"], [F(), good(w["ok"])], "")], [B, R], two=True)
 case("draft promises a refund", lambda w: [(w["id"] + w["q"], [V, F(), bad(w["refund"]), good(w["ok"])], "")], [B, R])
 case("draft invents references", lambda w: [(w["id"] + w["q"], [V, F(), bad(w["fake"]), good(w["ok"])], "")], [B, R])

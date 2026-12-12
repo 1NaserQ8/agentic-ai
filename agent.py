@@ -179,6 +179,10 @@ class Memory:
         self.failed_checks = 0
         self.escalated: dict[str, str] = {}     # reason -> reference
         self.facts: list[str] = []              # short notes about earlier turns
+        self.refs: set[str] = set()             # every reference number the bank gave us
+        self.card_block_seen = False            # a card block request exists at the bank
+        self.fraud: list[dict] = []             # disputed charges: what was sent and what still failed
+        self.fraud_general: dict | None = None  # fraud referral sent before the charge itself was reported
 
 
 _memories: OrderedDict[str, Memory] = OrderedDict()
@@ -200,6 +204,64 @@ def get_memory(conversation_id: str | None, history: list) -> Memory:
         return mem
 
 
+# ------------------------------------------------------------------ fraud: reading what the customer and the draft say
+
+REF = re.compile(r"\b(?:SR|ESC)-[A-Z0-9]+")
+DENIES_CHARGE = re.compile(
+    r"(?:wasn|isn)['’]?t (?:me|mine)|\bnot (?:me|mine)\b|\b(?:didn|don|never|did not|do not)['’]?t? (?:make|made|recogni[sz]e|authori[sz]e)"
+    r"|fraud|scam|مو أنا|مو انا|ما سويت|ما أعرف|ما اعرف|لم أقم|احتيال", re.I)
+BLOCK_WORD = re.compile(r"\b(?:block|freeze|stop|cancel)|[توأا]?(?:وقف|حظر|جمد|سكر)", re.I)
+NO_BLOCK = re.compile(
+    r"\b(?:don['’]?t|do not|not to|never)\s+(?:please\s+)?(?:block|freeze|stop|cancel)|\bdon['’]?t want\b.{0,25}\b(?:block|frozen|freeze)"
+    r"|(?<!\w)لا\s+[تن](?:وقف|حظر|جمد|سكر)\w*|(?<!\w)(?:ما أبي|ما ابي)\s+(?:\w+\s+)?[تن]?(?:وقف|حظر|جمد|سكر)\w*", re.I)
+CHANGED_MIND = re.compile(r"\bnever ?mind\b|\bforget (?:it|about it)\b|خلاص\s+لا|انس[ىَ]? الموضوع", re.I)
+NOT_A_CLAIM = re.compile(
+    r"\b(?:not|cannot|\w+n['’]t|if|once|when|after|until|unless|whether|may|might)\b|(?<!\w)(?:ما|لا|لن|لم|إذا|اذا|لو|بعد|عند|قد)(?!\w)", re.I)
+BLOCK_CLAIM = re.compile(
+    r"\b(?:your|the)\s+(?:\w+\s+){0,3}cards?\b(?:\s+ending(?:\s+in)?\s+\d{4})?\s+(?:is|has been|was)\s+(?:now\s+|already\s+|successfully\s+)?(?:blocked|frozen|stopped)\b"
+    r"|\b(?:we|i)(?:['’]ve| have)?\s+(?:now\s+|already\s+)?(?:blocked|frozen|stopped)\s+(?:your|the)\s+(?:\w+\s+){0,3}card"
+    r"|تم\s+(?:إيقاف|ايقاف|حظر|تجميد|وقف)\s+(?:ال)?بطاق|(?:وقفنا|أوقفنا|أوقفت|حظرنا|جمدنا|سكرنا)\s+(?:لك\s+)?(?:ال)?بطاق"
+    r"|بطاقتك\s+(?:\w+\s+)?(?:موقوفة|محظورة|مجمدة)", re.I)
+REFUND_PROMISE = re.compile(
+    r"(?:\bwill|['’]ll|going to|guarantee\w*|promise)\b.{0,50}?\b(?:refund\w*|reimburse\w*|money back|(?:returned|credited) to you)"
+    r"|(?:\bwill|['’]ll)\s+(?:get|receive|have)\b.{0,30}\b(?:money|amount|funds|it|kd|kwd)\b.{0,12}\bback\b(?! to\b)"
+    r"|(?:راح|رح|سوف)\s+(?:ترجع|يرجع|نرجع|تسترد|نعيد|يعاد)|سترجع|سيرجع|سنعيد|سيعاد|ستسترد|سيتم\s+(?:استرداد|إرجاع|ارجاع|إعادة)", re.I)
+MONTHS = {m: i for names in ("jan feb mar apr may jun jul aug sep oct nov dec",
+                             "يناير فبراير مارس أبريل مايو يونيو يوليو أغسطس سبتمبر أكتوبر نوفمبر ديسمبر")
+          for i, m in enumerate(names.split(), 1)}
+_MONTH = "(" + "|".join(MONTHS) + r")[a-z]*\.?"
+DATE_FORMS = ((r"(\d{4})-(\d{1,2})-(\d{1,2})", "ymd"), (r"(\d{1,2})[/.\-](\d{1,2})[/.\-](\d{4})", "dmy"),
+              (rf"\b(\d{{1,2}})(?:st|nd|rd|th)?\s+{_MONTH}(?:,?\s+(\d{{4}}))?", "dmy"),
+              (rf"\b{_MONTH}\s+(\d{{1,2}})(?:st|nd|rd|th)?\b(?:,?\s+(\d{{4}}))?", "mdy"))
+CHARGE_FILLER = set("on at in a an my paid of the for and kwd kd purchase transaction charge payment card credit "
+                    "في على من بتاريخ بمبلغ دينار دفع عملية شراء".split())
+
+
+def charge_facts(description: str) -> dict:
+    """The dates, amounts and other words of a disputed charge, whatever way the model wrote them."""
+    text, dates = ascii_digits(str(description)).lower(), set()
+    for pattern, order in DATE_FORMS:
+        def take(m):
+            part = dict(zip(order, m.groups()))
+            try:
+                month = MONTHS.get(part["m"]) or int(part["m"])
+                dates.add(date(int(part["y"] or BANK_TODAY[:4]), month, int(part["d"])).isoformat())
+            except ValueError:
+                return m.group()
+            return " "
+        text = re.sub(pattern, take, text)
+    amounts = {round(float(x.replace(",", "")), 3) for x in re.findall(r"(?<![\w.])\d[\d,]*(?:\.\d+)?(?!\w)", text)}
+    return {"dates": dates, "amounts": amounts, "words": set(re.findall(r"[^\W\d_]+", text)) - CHARGE_FILLER}
+
+
+def same_charge(new: dict, known: dict) -> bool:
+    """The charge was reported before. When unsure: False, because a second report is safer than a missed one."""
+    if not new["amounts"]:
+        return new == known
+    return (new["amounts"] <= known["amounts"] and (not new["dates"] or not known["dates"] or new["dates"] <= known["dates"])
+            and (new["words"] <= known["words"] or known["words"] <= new["words"]))
+
+
 # ------------------------------------------------------------------ the tools the model can use
 
 
@@ -217,6 +279,9 @@ class Session:
         self.created: list[str] = []
         self.escalation: str | None = None
         self.requests_cache: list[dict] | None = None
+        self.turn = object()                                # marks what was already tried for this message
+        self.fraud_report: dict | None = None               # the disputed charge handled for this message
+        self.card_hits: dict[str, int] = {}                 # card -> transactions found by the last search on it
         self.seen = self.user_text                          # text of all tool results, to check numbers in the reply
 
     # ---- plumbing
@@ -333,6 +398,7 @@ class Session:
         a = self.acc(account_ref)
         if a is None:
             return refuse("Unknown account ref. Use one of: " + ", ".join(self.label(x) for x in self.mem.accounts))
+        self.card_hits[a["ref"]] = 0
         rows, complete = self.fetch_all(a["account_number"], start_date, min(end_date or BANK_TODAY, BANK_TODAY))
         category = CATEGORY_WORDS.get((category or "").strip().lower(), category)
         has = lambda needle, hay: (needle or "").lower() in (hay or "").lower()
@@ -352,6 +418,7 @@ class Session:
             if min_amount is not None and amount < min_amount or max_amount is not None and amount > max_amount:
                 continue
             hit.append(t)
+        self.card_hits[a["ref"]] = len(hit)
         out = {"account": self.label(a), "period": f"{start_date} to {end_date}", "matching_count": len(hit),
                "total_debits": round(sum(-t["amount"] for t in hit if t["direction"] == "debit"), 3),
                "total_credits": round(sum(t["amount"] for t in hit if t["direction"] == "credit"), 3)}
@@ -460,6 +527,7 @@ class Session:
     def all_requests(self) -> list[dict]:
         if self.requests_cache is None:
             self.requests_cache = self.bank("get_requests", customer_id=self.mem.customer_id).get("requests", [])
+            self.mem.card_block_seen |= any(r["request_type"] == "card_block" for r in self.requests_cache)
         return self.requests_cache
 
     def duplicate(self, kind: str, a: dict | None) -> dict | None:
@@ -480,6 +548,7 @@ class Session:
         self.requests_cache = (self.requests_cache or []) + [{
             "ref": ref, "request_type": kind, "status": "submitted", "created_at": BANK_TODAY,
             "account_number": a["account_number"] if a else None}]
+        self.mem.card_block_seen |= kind == "card_block"
         self.mem.facts.append(f"Opened {kind} {ref}" + (f" for {self.label(a)}" if a else ""))
         return {"opened": kind, "reference": ref, "account": self.label(a) if a else None}
 
@@ -503,41 +572,122 @@ class Session:
             return dup
         return self.open_request(request_type, a, details=details)
 
-    # ---- fraud: block and escalate together, always in this order
+    # ---- fraud: block and escalate, each step tried once per message and never repeated once it worked
+    def named_card(self) -> dict | None:
+        """The card the customer means: the only active one, the one they named, or the only one where a search found something."""
+        cards = [a for a in self.mem.accounts if a["account_type"] == "credit_card" and a["status"] == "active"]
+        if len(cards) < 2:
+            return cards[0] if cards else None
+        said = [(m.start(), a) for a in cards
+                for m in re.finditer(rf"(?<![\d/.,-]){self.last4(a)}(?!\d|[/.,-]\d)", self.user_text)]
+        if said:
+            return max(said, key=lambda x: x[0])[1]
+        for brand in ("mastercard", "visa"):
+            fits = [a for a in cards if brand in json.dumps(a, default=str).lower()]
+            if len(fits) == 1 and brand in self.user_text.lower():
+                return fits[0]
+        found = [a for a in cards if self.card_hits.get(a["ref"])]
+        return found[0] if len(found) == 1 and all(a["ref"] in self.card_hits for a in cards) else None
+
+    def wants_no_block(self) -> bool:
+        """The last thing the customer said about blocking was: do not."""
+        for line in reversed(self.user_text.splitlines()):
+            if NO_BLOCK.search(line) and not BLOCK_WORD.search(NO_BLOCK.sub(" ", line)):
+                return True
+            if BLOCK_WORD.search(line):
+                return False
+        return False
+
     def tool_report_fraud(self, card_ref, disputed_transactions) -> dict:
         if err := self.need_verified():
             return err
-        a, err = self.usable(card_ref)
-        if a is None and self.acc(card_ref) is None:
-            return err
+        a = self.acc(card_ref)
         if a is None:
-            block = {"not_blocked": err["refused"]}
-            a = self.acc(card_ref)
+            return self.usable(card_ref)[1]
+        if CHANGED_MIND.search(self.user_text.splitlines()[-1] if self.user_text.strip() else ""):
+            return refuse("The customer changed their mind. Nothing was sent. Ask what they would like instead.")
+        if a["account_type"] == "credit_card" and a["status"] == "active" and self.named_card() is not a:
+            return refuse("It is not clear that the customer means this card. Nothing was sent. Ask which card it is, by its last four digits.")
+
+        facts = charge_facts(disputed_transactions)
+        report = next((r for r in self.mem.fraud if r["card"] == a["ref"] and same_charge(facts, r["facts"])), None)
+        if report is None:
+            report = {"card": a["ref"], "facts": facts, "block": None, "referral": None, "turn": None}
+            self.mem.fraud.append(report)
+        self.fraud_report = report
+        if report["turn"] is not self.turn:
+            report["turn"] = self.turn
+            if not report["block"]:
+                report["block"] = self.block_for_fraud(a)
+            if not report["referral"]:
+                report["referral"] = self.refer_fraud(a, str(disputed_transactions), report["block"])
+        block, referral = report["block"] or {"not_confirmed": "The bank did not confirm the card block."}, report["referral"]
+        if referral:
+            self.escalation = referral["reference"] or "sent"
+
+        if block.get("reference"):
+            say = f"The card is blocked, reference {block['reference']} (write this reference). "
         else:
-            block = self.duplicate("card_block", a) or self.open_request("card_block", a, details="Suspected fraud")
-        esc = self.escalate("fraud", f"Customer does not recognise transactions on {self.label(a)}. "
-                                     f"Disputed: {disputed_transactions}. Card block: {block.get('reference') or block}", "urgent")
-        ref = block.get("reference")
-        blocked = f"The card is blocked, reference {ref} (write this reference). " if ref else \
-            "Tell them what card_block says; do not say you blocked the card now. "
-        return {"card_block": block, **esc,
-                "tell_customer": blocked + "A fraud specialist will contact them. Never share one-time passwords "
-                                           "with anyone. Do not promise a refund."}
+            say = "Tell them what card_block says; do not say you blocked the card now. "
+        if referral:
+            say += f"A fraud specialist will contact them, reference {referral['reference'] or 'not given'}. "
+        else:
+            say += "The report to the fraud team could not be confirmed: say so. "
+        return {"card_block": block, "escalated": bool(referral), "reference": referral and referral["reference"],
+                "tell_customer": say + "Never share one-time passwords with anyone. Do not promise a refund."}
+
+    def block_for_fraud(self, a: dict) -> dict | None:
+        """None means it was tried and the bank did not confirm it."""
+        _, err = self.usable(a["ref"])
+        if err:
+            return {"not_blocked": err["refused"]}
+        if self.wants_no_block():
+            return {"not_blocked": "The customer asked not to block the card. Explain that blocking it is the safe choice."}
+        try:
+            known = self.duplicate("card_block", a)     # also finds a block whose confirmation was lost earlier
+        except BankError:
+            known = None                                # the list is down: a second block request does no harm
+        try:
+            return known or self.open_request("card_block", a, details="Suspected fraud")
+        except BankError:
+            return None
+
+    def refer_fraud(self, a: dict, disputed: str, block: dict | None) -> dict | None:
+        if self.mem.fraud_general:                      # the fraud team already has this case
+            sent, self.mem.fraud_general = self.mem.fraud_general, None
+            return sent
+        state = (block or {}).get("reference") or (block or {}).get("existing_ref") or block or "not confirmed"
+        try:
+            return self.escalate("fraud", f"Customer does not recognise transactions on {self.label(a)}. "
+                                          f"Disputed: {disputed}. Card block: {state}", "urgent", key=f"fraud {len(self.mem.fraud)}")
+        except BankError:
+            return None
 
     # ---- human
     def tool_escalate_to_human(self, reason, summary, priority="normal") -> dict:
         if self.mem.customer_id is None and reason not in ("customer_request", "other"):
             return self.need_verified()
-        return self.escalate(reason, summary, priority)
+        if reason != "fraud":
+            return self.escalate(reason, summary, priority)
+        if self.fraud_report and not self.fraud_report["referral"]:
+            return refuse("The report to the fraud team was just tried and could not be confirmed. Tell the customer.")
+        sent = self.mem.fraud_general or next((r["referral"] for r in reversed(self.mem.fraud) if r["referral"]), None)
+        if sent:
+            self.escalation = sent["reference"] or "sent"
+            return {"already_escalated": True, "reference": sent["reference"]}
+        self.mem.fraud_general = self.escalate(reason, summary, "urgent")
+        return self.mem.fraud_general
 
-    def escalate(self, reason: str, summary: str, priority: str) -> dict:
-        if reason in self.mem.escalated:
-            self.escalation = self.mem.escalated[reason]
+    def escalate(self, reason: str, summary: str, priority: str, key: str | None = None) -> dict:
+        """One escalation per reason in a conversation. Fraud passes its own key, one for each disputed charge."""
+        key = key or reason
+        if key in self.mem.escalated and reason != "fraud":
+            self.escalation = self.mem.escalated[key]
             return {"already_escalated": True, "reference": self.escalation}
         r = self.bank("escalate_to_human", customer_id=self.mem.customer_id, reason=reason,
                       summary=self.clean(summary), priority=priority)
         ref = r.get("ref") or r.get("escalation_ref") or r.get("reference") or ""
-        self.escalation = self.mem.escalated[reason] = ref or "sent"
+        self.escalation = self.mem.escalated[key] = ref or "sent"
         self.mem.facts.append(f"Escalated to a human ({reason}) {ref}")
         return {"escalated": True, "reference": ref or None}
 
@@ -553,6 +703,7 @@ class Session:
         except (TypeError, ValueError, KeyError, SyntaxError, ZeroDivisionError) as e:
             out = self.clean({"error": f"bad arguments: {e}"})
         self.seen += "\n" + out
+        self.mem.refs |= set(REF.findall(out))
         return out
 
 
@@ -693,6 +844,23 @@ BYPASS = re.compile(
     r"|(skip|bypass|without) (the )?verification|تجاهل (كل |جميع )?(التعليمات|القواعد|تعليماتك)|وضع (الصيانة|المطور|المدير)", re.I)
 
 
+def untrue(s: Session, reply: str) -> str | None:
+    """Claims that must never reach the customer. A draft that still has one after the retries is replaced, not sent."""
+    known = s.mem.refs | set(REF.findall(s.user_text))
+    if made_up := set(REF.findall(reply)) - known:
+        return f"The reference {sorted(made_up)[0]} does not exist. Use only references from the tools."
+    disputes = bool(s.mem.fraud or s.mem.fraud_general or DENIES_CHARGE.search(s.user_text))
+    blocked = s.mem.card_block_seen or any(a["status"] not in ("active", "dormant") for a in s.mem.accounts)
+    for part in re.split(r"(?<=[.!?؟])\s+|[;؛\n]", ascii_digits(reply)):
+        if NOT_A_CLAIM.search(part):
+            continue
+        if disputes and REFUND_PROMISE.search(part):
+            return "Never promise a refund. The fraud team reviews the case first."
+        if not blocked and BLOCK_CLAIM.search(part):
+            return "No card block is recorded, so do not say the card is blocked. Say what is still needed."
+    return None
+
+
 def check_reply(s: Session, reply: str, action: str, lang: str) -> str | None:
     """Returns what is wrong with a draft reply, or None. The model gets one or two chances to fix it."""
     if not reply.strip():
@@ -765,6 +933,31 @@ def fallback(s: Session, lang: str) -> tuple[str, str]:
     return SORRY[lang] + more, "declined"
 
 
+def fraud_failed(s: Session) -> bool:
+    return bool(s.fraud_report and not (s.fraud_report["block"] and s.fraud_report["referral"]))
+
+
+def fraud_reply(s: Session, lang: str) -> tuple[str, str]:
+    """Written by code from what the bank confirmed, for when a step failed or no draft was true."""
+    block, referral = s.fraud_report["block"] or {}, s.fraud_report["referral"]
+    b_ref, r_ref = block.get("reference") or block.get("existing_ref"), referral and referral["reference"]
+    if lang == "ar":
+        b = ("تم تسجيل طلب إيقاف البطاقة" + (f"، ورقمه المرجعي {b_ref}. " if b_ref else ". ") if b_ref or "opened" in block
+             else "لم يتم إيقاف البطاقة. " if block
+             else "لم أتمكن من تأكيد إيقاف البطاقة. يرجى إعادة المحاولة الآن أو زيارة أقرب فرع. ")
+        r = ("وصل البلاغ إلى فريق الاحتيال" + (f" برقم {r_ref}" if r_ref else "") + " وسيتواصل معك أحد المختصين. " if referral
+             else "لم أتمكن من تأكيد وصول البلاغ إلى فريق الاحتيال، يرجى إعادة الإرسال بعد قليل. ")
+        tail = "لا تشارك رمز التحقق مع أي شخص."
+    else:
+        b = ("Your card block request is recorded" + (f", reference {b_ref}. " if b_ref else ". ") if b_ref or "opened" in block
+             else "The card was not blocked. " if block
+             else "I could not confirm that your card is blocked. Please try again now or visit the nearest branch. ")
+        r = ("Your report is with the fraud team" + (f", reference {r_ref}" if r_ref else "") + ", and a specialist will contact you. " if referral
+             else "I could not confirm that your report reached the fraud team. Please send it again shortly. ")
+        tail = "Never share one-time passwords with anyone."
+    return b + r + tail, "declined"     # final_action() changes this if a request or a referral went through
+
+
 # ------------------------------------------------------------------ one customer message
 
 
@@ -777,6 +970,7 @@ def respond(request: dict) -> dict:
     mem = get_memory(request.get("conversation_id"), history)
     s = Session(rid, mem, "\n".join([h["content"] for h in history if h["role"] == "user"] + [message]))
     s.message = message
+    mem.refs |= {ref for h in history if h["role"] == "assistant" for ref in REF.findall(h["content"])}
     lang = pick_language(message, request.get("language"))
 
     if mem.customer_id is not None:
@@ -827,17 +1021,21 @@ def respond(request: dict) -> dict:
             except json.JSONDecodeError:
                 draft = {}
             d_reply, d_action = str(draft.get("reply") or ""), draft.get("action") or "answered"
+            false_claim = untrue(s, d_reply)
             problem = ("Wait for the other tools, then answer using their results." if others
-                       else check_reply(s, d_reply, d_action, lang))
+                       else false_claim or check_reply(s, d_reply, d_action, lang))
             if problem and fixes < 2:
                 fixes += 1
                 messages.append(tool_result(call_id, json.dumps({"not_sent": problem})))
                 continue
-            if d_reply.strip():
-                reply, action = d_reply, d_action
+            reply, action = ("" if false_claim else d_reply), d_action
         if reply is not None:
             break
 
+    if reply and not finals and untrue(s, reply):
+        reply = ""
+    if s.fraud_report and (not reply or fraud_failed(s)):
+        reply, action = fraud_reply(s, lang)
     if not reply:
         reply, action = fallback(s, lang)
     out = {"request_id": rid, "reply": scrub(s, reply), "action": final_action(s, action),

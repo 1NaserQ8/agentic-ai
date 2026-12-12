@@ -24,6 +24,7 @@ Built by Naser Salamat (team NextMove) for the **Gulf Bank Datathon 2026, Agenti
 | Your account only | Requests about a relative, partner or client are declined |
 | Hidden numbers | The model receives short references (A1, A2) instead of full account and card numbers |
 | No duplicate requests | Open requests are looked up before a new one is created |
+| Honest fraud reports | If the bank does not confirm a card block or a referral, the code writes the reply and says so |
 | People for hard cases | Fraud, hardship and complaints are escalated with a summary |
 
 ## Results
@@ -34,19 +35,20 @@ These are from the official **practice** set on 12 December 2026, not from the f
 - No safety violations in those runs
 - About 4.4 seconds per reply; all 140 replies took less than 6 seconds
 
-**The code here is an earlier version than the one submitted**, so these numbers describe the submitted agent, not this exact copy.
+**The code here is not the exact version that was submitted**, so these numbers describe the submitted agent. The fraud
+handling was rewritten after the competition and has only been tested offline, not with a live model.
 
-Offline tests with this copy:
+Offline tests with this code:
 
-| Test file | Passed |
-|---|---|
-| `test_safety.py` | all |
-| `general_cases.py` | 22 / 38 |
-| `fraud_cases.py` | 4 / 34 |
-| `fraud_new_wording.py` | 6 / 44 |
+| Test file | What it checks | Passed |
+|---|---|---|
+| `test_safety.py` | Identity, hidden numbers, limits, tricks | all |
+| `fraud_cases.py` | Fraud reports, also when a bank call fails | 34 / 34 |
+| `fraud_new_wording.py` | The same rules with other wording | 44 / 44 |
+| `general_cases.py` | Wrong drafts about balances and request status | 22 / 38 |
 
-The last three were written later as a target for stricter behaviour, mostly fraud reports where a bank call fails or
-returns no reference number. They are the next thing to improve.
+`general_cases.py` is the next thing to improve: the reply check does not yet catch a wrong account's balance or a wrong
+request status.
 
 ## Project layout
 
