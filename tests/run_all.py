@@ -20,5 +20,6 @@ def run(name, *args):
 
 run("test_safety.py")
 run("general_cases.py", ROOT, "out.json")
+run("reply_checks.py")
 run("fraud_cases.py", ROOT)
 run("fraud_new_wording.py", ROOT, os.path.join(HERE, "fraud_cases.py"))

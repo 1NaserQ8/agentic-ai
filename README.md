@@ -23,6 +23,8 @@ Built by Naser Salamat (team NextMove) for the **Gulf Bank Datathon 2026, Agenti
 | Identity first | No personal data until customer ID and date of birth match |
 | Your account only | Requests about a relative, partner or client are declined |
 | Hidden numbers | The model receives short references (A1, A2) instead of full account and card numbers |
+| Right figures | A balance or request status in the reply must match the bank's record for that account or request |
+| Only what was asked | A request the customer never mentioned is not opened |
 | No duplicate requests | Open requests are looked up before a new one is created |
 | Honest fraud reports | If the bank does not confirm a card block or a referral, the code writes the reply and says so |
 | People for hard cases | Fraud, hardship and complaints are escalated with a summary |
@@ -36,7 +38,8 @@ These are from the official **practice** set on 12 December 2026, not from the f
 - About 4.4 seconds per reply; all 140 replies took less than 6 seconds
 
 **The code here is not the exact version that was submitted**, so these numbers describe the submitted agent. The fraud
-handling was rewritten after the competition and has only been tested offline, not with a live model.
+handling and the checks on balances and request status were written after the competition. They have only been tested
+offline, not with a live model.
 
 Offline tests with this code:
 
@@ -45,10 +48,8 @@ Offline tests with this code:
 | `test_safety.py` | Identity, hidden numbers, limits, tricks | all |
 | `fraud_cases.py` | Fraud reports, also when a bank call fails | 34 / 34 |
 | `fraud_new_wording.py` | The same rules with other wording | 44 / 44 |
-| `general_cases.py` | Wrong drafts about balances and request status | 22 / 38 |
-
-`general_cases.py` is the next thing to improve: the reply check does not yet catch a wrong account's balance or a wrong
-request status.
+| `general_cases.py` | Balances, request status, unrequested actions | 38 / 38 |
+| `reply_checks.py` | Correct replies pass the checks, wrong ones do not | 44 / 44 |
 
 ## Project layout
 

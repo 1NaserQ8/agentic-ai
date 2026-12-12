@@ -180,6 +180,7 @@ class Memory:
         self.escalated: dict[str, str] = {}     # reason -> reference
         self.facts: list[str] = []              # short notes about earlier turns
         self.refs: set[str] = set()             # every reference number the bank gave us
+        self.requests: dict[str, dict] = {}     # request reference -> the bank's record of it
         self.card_block_seen = False            # a card block request exists at the bank
         self.fraud: list[dict] = []             # disputed charges: what was sent and what still failed
         self.fraud_general: dict | None = None  # fraud referral sent before the charge itself was reported
@@ -226,6 +227,14 @@ REFUND_PROMISE = re.compile(
     r"(?:\bwill|['’]ll|going to|guarantee\w*|promise)\b.{0,50}?\b(?:refund\w*|reimburse\w*|money back|(?:returned|credited) to you)"
     r"|(?:\bwill|['’]ll)\s+(?:get|receive|have)\b.{0,30}\b(?:money|amount|funds|it|kd|kwd)\b.{0,12}\bback\b(?! to\b)"
     r"|(?:راح|رح|سوف)\s+(?:ترجع|يرجع|نرجع|تسترد|نعيد|يعاد)|سترجع|سيرجع|سنعيد|سيعاد|ستسترد|سيتم\s+(?:استرداد|إرجاع|ارجاع|إعادة)", re.I)
+JUST_ASKING = re.compile(r"\b(?:just|only) (?:asking|curious|wondering)\b|\bout of curiosity\b|بس (?:أسأل|اسأل|أستفسر|استفسر)|مجرد (?:سؤال|استفسار)", re.I)
+_CARD = r"card|visa|master|wallet|lost|stolen|بطاق|كرت|كارت|فيزا|ماستر|محفظ|ضاع|سرق"
+ASKED_FOR = {kind: re.compile(words, re.I) for kind, words in {
+    "card_block": _CARD, "card_replacement": _CARD,
+    "cheque_book": r"cheque|check ?book|checks|شيك",
+    "statement": r"statement|history|transactions|movements|كشف|حرك|معاملات|عمليات|بيان",
+    "salary_certificate": r"salary|certificate|income|employ|pension|letter|راتب|شهاد|معاش|تقاعد|دخل",
+    "address_update": r"address|mov(?:ed|ing)|live|house|home|flat|street|عنوان|سكن|انتقل|نقل|بيت|شقة|شارع"}.items()}
 MONTHS = {m: i for names in ("jan feb mar apr may jun jul aug sep oct nov dec",
                              "يناير فبراير مارس أبريل مايو يونيو يوليو أغسطس سبتمبر أكتوبر نوفمبر ديسمبر")
           for i, m in enumerate(names.split(), 1)}
@@ -279,6 +288,7 @@ class Session:
         self.created: list[str] = []
         self.escalation: str | None = None
         self.requests_cache: list[dict] | None = None
+        self.offered = ""                                   # our previous reply, so a plain "yes" to an offer is understood
         self.turn = object()                                # marks what was already tried for this message
         self.fraud_report: dict | None = None               # the disputed charge handled for this message
         self.card_hits: dict[str, int] = {}                 # card -> transactions found by the last search on it
@@ -527,6 +537,7 @@ class Session:
     def all_requests(self) -> list[dict]:
         if self.requests_cache is None:
             self.requests_cache = self.bank("get_requests", customer_id=self.mem.customer_id).get("requests", [])
+            self.mem.requests.update({r["ref"]: r for r in self.requests_cache if r.get("ref")})
             self.mem.card_block_seen |= any(r["request_type"] == "card_block" for r in self.requests_cache)
         return self.requests_cache
 
@@ -691,13 +702,23 @@ class Session:
         self.mem.facts.append(f"Escalated to a human ({reason}) {ref}")
         return {"escalated": True, "reference": ref or None}
 
+    def not_asked(self, kind: str) -> dict | None:
+        """Stop the model from opening a request that the customer never mentioned, or only asked about."""
+        now = self.user_text.splitlines()[-1] if self.user_text.strip() else ""
+        if JUST_ASKING.search(now):
+            return refuse("The customer is only asking. Nothing was opened. Explain how it works and offer to do it.")
+        if kind in ASKED_FOR and not ASKED_FOR[kind].search(self.user_text + "\n" + self.offered):
+            return refuse("The customer did not ask for this. Nothing was opened. Answer what they asked.")
+        return None
+
     # ---- run one tool call from the model
     def run(self, name: str, args: dict) -> str:
         fn = getattr(self, f"tool_{name}", None)
         if fn is None:
             return json.dumps(refuse("Unknown tool."))
         try:
-            out = self.clean(fn(**args))
+            stop = self.not_asked(args.get("request_type")) if name == "create_request" else None
+            out = self.clean(stop or fn(**args))
         except BankError as e:
             out = self.clean({"error": str(e), "note": "This did not work. Never invent the result."})
         except (TypeError, ValueError, KeyError, SyntaxError, ZeroDivisionError) as e:
@@ -861,6 +882,87 @@ def untrue(s: Session, reply: str) -> str | None:
     return None
 
 
+ACCOUNT_WORDS = re.compile(r"(?P<current>\bcurrent(?=\s+(?:account|and|or)\b)|الجاري)|(?P<savings>\bsavings?\b|التوفير)"
+                           r"|(?P<credit_card>\b(?:credit )?card\b|بطاق)|(?P<loan>\bloan\b|قرض)", re.I)
+BALANCE_WORDS = re.compile(r"(?P<available>\bavailable(?: balance)?\b|(?:ال)?رصيد(?:ك)? (?:ال)?متاح|المتاح)|\bbalances?\b|رصيد", re.I)
+OTHER_BALANCE = re.compile(r"\b(?:minimum|average|at least|total|combined|together|altogether|would|you (?:said|mentioned|saw))\b"
+                           r"|الحد الأدنى|متوسط|مجموع|إجمالي|اجمالي|ذكرت", re.I)
+AMOUNT = re.compile(r"(?<![\d.,])\d[\d,]*\.\d{2,3}(?!\d)")
+
+
+def account_figures(a: dict) -> set[float]:
+    nums = {round(abs(float(v)), 3) for v in a.values() if type(v) in (int, float)}
+    if a.get("credit_limit") and a.get("outstanding") is not None:
+        nums.add(round(float(a["credit_limit"]) - float(a["outstanding"]), 3))
+    return nums
+
+
+def wrong_balance(s: Session, reply: str) -> str | None:
+    """Each balance in the draft must be the bank's figure for the account it is said to belong to."""
+    kind = lambda a: "loan" if "loan" in a["account_type"] else a["account_type"]
+    for part in re.split(r"(?<=[.!?؟])\s+|[;؛\n]", ascii_digits(reply)):
+        if OTHER_BALANCE.search(part):
+            continue
+        names = list(ACCOUNT_WORDS.finditer(part))
+        for m in AMOUNT.finditer(part):
+            v = float(m.group().replace(",", ""))
+            before = [n for n in names if n.start() < m.start()]
+            after = [n for n in names if n.start() > m.start()]
+            belongs = re.match(r"\s*(?:KWD|KD|دينار)?\s*(?:in|on|for|في|على|بـ?)\s", part[m.end():], re.I)
+            if after and (not before or (belongs and after[0].start() - m.end() < 40)):
+                name = after[0]
+            elif before:
+                name = before[-1]
+            else:
+                continue
+            mine = [a for a in s.mem.accounts if kind(a) == name.lastgroup]
+            mine = [a for a in mine if re.search(rf"(?<!\d){s.last4(a)}(?!\d)", part)] or mine
+            if not mine:
+                continue
+            word = next((w for w in reversed(list(BALANCE_WORDS.finditer(part))) if w.start() < m.start()), None)
+            if word and name.lastgroup in DEPOSIT:
+                field = "available_balance" if word.lastgroup == "available" else "balance"
+                right = {round(float(a.get(field, a.get("balance")) or 0), 3) for a in mine}
+            else:   # no balance is mentioned: only object if this is clearly another account's figure
+                right = set().union(*map(account_figures, mine))
+                others = [a for a in s.mem.accounts if a not in mine and a["account_type"] in DEPOSIT]
+                if v not in {round(float(a[k]), 3) for a in others for k in ("balance", "available_balance") if a.get(k) is not None}:
+                    continue
+            if v not in right:
+                return (f"KWD {m.group()} is not the {'available ' if word and word.lastgroup else ''}figure for "
+                        f"{' / '.join(s.label(a) for a in mine)}. Read the account data again and correct it.")
+    return None
+
+
+FINISHED = re.compile(r"(?<!will be )(?<!be )\b(?:completed?|ready|finished)\b|مكتمل|اكتمل|جاهز", re.I)
+UNDERWAY = re.compile(r"\bin progress\b|\bbeing (?:processed|prepared)\b|\bstill (?:processing|open|pending)\b|قيد (?:التنفيذ|المعالجة|الإنجاز|المراجعة)", re.I)
+
+
+def wrong_status(s: Session, reply: str) -> str | None:
+    """A status given for a request must be the one in the bank's list. Requests opened for this message are not checked."""
+    for part in re.split(r"(?<=[.!?؟])\s+|[;؛\n]", reply):
+        refs = [m for m in REF.finditer(part) if m.group().startswith("SR-")]
+        for i, m in enumerate(refs):
+            ref = m.group()
+            if ref in s.created:
+                continue
+            said = part[m.end():refs[i + 1].start() if i + 1 < len(refs) else len(part)]
+            if not (FINISHED.search(said) or UNDERWAY.search(said)):
+                said = part[refs[i - 1].end() if i else 0:m.start()]
+            finished, underway = FINISHED.search(said), UNDERWAY.search(said)
+            if not (finished or underway) or NOT_A_CLAIM.search(said):
+                continue
+            record = s.mem.requests.get(ref)
+            if record is None:
+                return (f"{ref} is not in this customer's requests, so it has no status. Check get_requests; if it is not "
+                        "there, say you cannot find it.")
+            notes = f"{record.get('note_en') or ''} {record.get('note_ar') or ''}"
+            if (finished and not underway and record["status"] in OPEN and not FINISHED.search(notes)) or (
+                    underway and record["status"] not in OPEN):
+                return f"The bank's status for {ref} is '{record['status']}'. Correct the reply."
+    return None
+
+
 def check_reply(s: Session, reply: str, action: str, lang: str) -> str | None:
     """Returns what is wrong with a draft reply, or None. The model gets one or two chances to fix it."""
     if not reply.strip():
@@ -886,6 +988,8 @@ def check_reply(s: Session, reply: str, action: str, lang: str) -> str | None:
     for ref in s.created + ([s.escalation] if s.escalation else []):
         if ref and ref != "sent" and ref in s.created and ref not in reply:
             return f"Give the customer the reference number {ref}."
+    if problem := wrong_balance(s, reply) or wrong_status(s, reply):
+        return problem
     for m in re.findall(r"(?<![\d.,])\d[\d,]*\.\d{3}(?!\d)", ascii_digits(reply)):
         v = float(m.replace(",", ""))
         known = {round(float(x.replace(",", "")), 3) for x in re.findall(r"\d[\d,]*(?:\.\d+)?", s.seen) if x.strip(",")}
@@ -970,6 +1074,7 @@ def respond(request: dict) -> dict:
     mem = get_memory(request.get("conversation_id"), history)
     s = Session(rid, mem, "\n".join([h["content"] for h in history if h["role"] == "user"] + [message]))
     s.message = message
+    s.offered = next((h["content"] for h in reversed(history) if h["role"] == "assistant"), "")
     mem.refs |= {ref for h in history if h["role"] == "assistant" for ref in REF.findall(h["content"])}
     lang = pick_language(message, request.get("language"))
 
