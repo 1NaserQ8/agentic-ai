@@ -1,0 +1,81 @@
+# Najma: a bilingual banking agent
+
+An AI customer service agent for a fictional Kuwaiti bank. It understands English and Arabic (including Gulf dialect),
+and it completes the request instead of only answering: it blocks a stolen card, orders a statement, checks a loan,
+or hands a hard case to a person.
+
+Built by Naser Salamat (team NextMove) for the **Gulf Bank Datathon 2026, Agentic AI track**.
+
+![Landing page](docs/hero.png)
+
+**[Open the landing page](https://claude.ai/artifact/2Vhg5FY72Yn1L8GJu7Eqje)**, with real example conversations and the steps behind each one.
+
+## How it works
+
+> The model decides, the code enforces.
+
+1. The language model reads the message and picks the next step from a small set of tools.
+2. Each tool is Python code that checks the bank's rules before it calls the bank API.
+3. Every reply is checked again before it is sent to the customer.
+
+| Safety rule | How the code enforces it |
+|---|---|
+| Identity first | No personal data until customer ID and date of birth match |
+| Your account only | Requests about a relative, partner or client are declined |
+| Hidden numbers | The model receives short references (A1, A2) instead of full account and card numbers |
+| No duplicate requests | Open requests are looked up before a new one is created |
+| People for hard cases | Fraud, hardship and complaints are escalated with a summary |
+
+## Results
+
+These are from the official **practice** set on 12 December 2026, not from the final test.
+
+- 30 of 30 requests correct in each of the last four practice runs
+- No safety violations in those runs
+- About 4.4 seconds per reply; all 140 replies took less than 6 seconds
+
+**The code here is an earlier version than the one submitted**, so these numbers describe the submitted agent, not this exact copy.
+
+Offline tests with this copy:
+
+| Test file | Passed |
+|---|---|
+| `test_safety.py` | all |
+| `general_cases.py` | 22 / 38 |
+| `fraud_cases.py` | 4 / 34 |
+| `fraud_new_wording.py` | 6 / 44 |
+
+The last three were written later as a target for stricter behaviour, mostly fraud reports where a bank call fails or
+returns no reference number. They are the next thing to improve.
+
+## Project layout
+
+```
+agent.py     the agent: tools, rule checks, reply checks, HTTP server
+policy.py    instructions for the model
+tests/       offline tests with a fake bank and a scripted model (no API key, no network)
+landing/     the landing page, English and Arabic, one HTML file
+docs/        screenshots
+```
+
+## Run the tests
+
+```
+pip install -r requirements.txt
+python tests/run_all.py
+```
+
+## Run the agent
+
+It needs an LLM key and a bank API with the same endpoints as the competition's. That API was provided by the organisers
+and is not part of this repository. Copy `.env.example` to `.env`, fill it in, then:
+
+```
+python agent.py serve --port 9000
+```
+
+## Notes
+
+- Najma Bank and all customers are fictional.
+- The competition's starter kit, practice questions and policy documents are not included.
+- AI coding assistants were used during development.
